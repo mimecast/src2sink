@@ -35,6 +35,18 @@ set out in [`docs/releasing.md`](docs/releasing.md).
   shapes only; the size script measures §3.5's three record-shrinking candidates
   in exact bytes. Neither is in the `ci` chain — both need a real fleet.
 
+### Security
+
+- **Dependency advisories cleared.** 30 open advisories against `filelock`
+  4.2.4, all fixed by 4.3.0 or earlier; the lockfile now resolves 4.6.1.
+  `filelock` is a development dependency, so nothing an installer fetches was
+  affected.
+
+  The refresh upgrades every locked package, 19 in all. **One is a runtime
+  dependency:** `tree-sitter` 0.26.0 → 0.27.0. The detection gate, the
+  language-support gate and the golden-output snapshots all pass unchanged, so
+  extraction is byte-identical on the fixtures and no rescan is needed.
+
 ## [3.2.0] - 2026-10-30
 
 ### ⚠️ Upgrading
