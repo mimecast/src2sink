@@ -40,6 +40,11 @@ reporting a wrong result:
   release in this cycle, and is now fixed and recorded in the closed-issues
   file.
 
+* **Checking a public claim against the code.** `OI-44` to `OI-49` came from
+  reading a conference abstract about the tool one sentence at a time and
+  asking whether `paths.py` does what the sentence says. They were found by
+  reading, on 2026-11-30, and none has been reproduced with a test yet.
+
 Everything fixed is recorded in
 [`src2sink-closed-issues.md`](src2sink-closed-issues.md) with its resolution and
 commit; this file holds only what is still open, so its length is the backlog.
@@ -61,6 +66,7 @@ Every issue below is scheduled in
 |---|---|
 | `OI-36` sweep | Phase 1 — **done**: 43 → 36, both named clusters fixed, before `OI-34` as planned |
 | `OI-43` | **unscheduled** — the gate in step 1 is small and belongs early, beside `OI-36`'s remaining sweep |
+| `OI-44` to `OI-49` | **unscheduled**: found 2026-11-30. `OI-44` and `OI-45` come before any release or talk that claims source-to-sink paths; `OI-47` is easier after Phase 2 |
 | `OI-27`, `OI-34` | Phase 2 — one piece of work; both want an authoritative statement of the estate |
 | `OI-20` | Phase 3 |
 | `OI-22`, `OI-23` | Phase 4 — `OI-22` is load-bearing for `OI-34`, since `.git` cannot discriminate when a fifth of the fleet lacks it |
@@ -83,6 +89,12 @@ Every issue below is scheduled in
 | OI-35 | 35 | Api-client discovery rescans the whole fleet once per class | small | reported from the field; node visits grew ~15x per doubling of the repo count | **closed** |
 | OI-36 | 36 | Detection paths fail to empty, or to a wrong answer, without emitting a signal | large | **gate shipped in 3.0.0**; sweep phase 1 shipped in 4.0 — the two named clusters fixed, debt **43 → 36**, and the run manifest now counts what could not be parsed. The remaining 36 are the tail | **P1** |
 | OI-43 | 43 | Language support is a matrix, and only the JVM column is filled | medium | outside Java/Kotlin, `OI-17`'s T1 and T2 tiers are structurally unreachable — every non-JVM call resolves `low` or not at all, undocumented. Go type declarations are discarded outright | **P1** |
+| OI-44 | 44 | Taint is carried by parameter name only, so a local variable ends the path | medium | the commonest way a statement is built produces no path, even with zero hops; found by reading, not yet reproduced | **P0** |
+| OI-45 | 45 | Taint does not flow back through a return value | medium | a builder method that returns the statement breaks the path; depends on `OI-44` | **P1** |
+| OI-46 | 46 | A path ignores sanitisers and validation | small | over-taint; the `sanitiser` role and the `parameterised` posture exist and the search consults neither | **P2** |
+| OI-47 | 47 | A path stops at the repository boundary, and nothing joins the pieces | large | library and service flows are a path, a table and an edge that the reader assembles; one part unverified | **P1** |
+| OI-48 | 48 | Internal-library taint tables are seeded for Java only, by regex | medium | the only description of second-party code is hand-curated from seven patterns | **P2** |
+| OI-49 | 49 | The documentation claims more than the path search delivers | small | readers are told paths are found and not which are missed; README still carries internal wording | **P2** |
 | OI-39 | 39 | The test-path predicate excluded production code and admitted test code | small | `api/latest/` contributed nothing to the metabase, silently; test files beside their code were extracted as though they shipped | **closed** |
 | OI-40 | 40 | A candidate's `target_repo` names the client library when the library is its own repo | small | 42 of 191 candidates named the wrong node; the correction agrees with the hand-authored bindings 11/11 | **closed** |
 
@@ -1235,3 +1247,261 @@ real path, honestly labelled; the estate's Java and Kotlin — the bulk of the
 observed fleet — has the full picture. What is missing is coverage the reader has
 no way to know is missing, which is why the gate and the note matter more than
 the grammars.
+
+---
+
+## 44. Taint is carried by parameter name only, so a local variable ends the path  `OI-44`
+
+**Severity:** Critical. This is the commonest way a statement is built, and it is
+the case the tool is named for. `OI-17` delivered source-to-sink paths; this is
+the hole in them.
+
+**Found:** 2026-11-30, by checking the sentence "it reports which entry points
+reach which sinks" in a conference abstract against `paths.py`. Found by reading.
+**Not yet reproduced with a test**, which is the first step.
+
+### Symptom
+
+`find_tainted_paths` seeds the tainted set with the entry method's parameter
+*names*. A call is followed only if one of its argument expressions mentions a
+tainted name, and a sink counts only if its recorded text mentions one. Nothing
+reads assignments, so a value copied or concatenated into a local is no longer
+tainted.
+
+```java
+@PostMapping("/stock")
+public List<Stock> find(@RequestParam String ref) {
+    String sql = "SELECT * FROM stock WHERE ref = '" + ref + "'";
+    return jdbcTemplate.query(sql, mapper);
+}
+```
+
+The tainted set is `{ref}`. The sink text mentions `jdbcTemplate`, `query`, `sql`
+and `mapper`. No path is reported, with zero hops between the door and the sink.
+The same happens one layer up: `stockService.find(sql)` carries `sql`, which is
+not tainted, so the hop is pruned as though it carried nothing.
+
+### What still works
+
+The sink itself is still found and its posture is still classified:
+`sql_parameterisation` follows concatenated symbols and labels this statement
+`raw`. So the metabase knows a constructed statement is executed here. What is
+lost is the finding that links this entry point's input to it.
+
+### Proposed fix
+
+1. **Observe assignments.** Record local declarations and assignments per
+   enclosing method: target name and right-hand expression. This is an
+   observation, so it belongs in extraction and costs a rescan.
+2. **Close the tainted set per method.** Before sinks and calls in a scope are
+   examined, grow the tainted set to a fixed point: a local whose right-hand
+   side mentions a tainted name becomes tainted.
+3. **Keep it flow-insensitive to begin with.** A reassignment to a constant
+   will over-taint. Say so in the finding's evidence, and do not attempt
+   ordering until a measurement shows the over-taint matters.
+
+### Suggested tests
+
+* A parameter concatenated into a local that reaches a sink in the same method
+  yields a path with zero hops.
+* A parameter assigned to a local that is passed to a callee yields a path
+  through that hop.
+* A chain of locals (`a = ref; b = a; c = "x" + b`) is followed.
+* A local assigned only from a literal is not tainted.
+* The canonical chain and the decoy tests in `test_tainted_paths.py` are
+  unchanged.
+
+---
+
+## 45. Taint does not flow back through a return value  `OI-45`
+
+**Severity:** High. A helper that builds the statement and returns it is as common
+as a local, and usually appears with one.
+
+**Found:** 2026-11-30, with `OI-44`. Found by reading; not yet reproduced.
+
+### Symptom
+
+The walker moves down the call graph only. `_tainted_params` binds tainted
+arguments to the callee's parameters, and nothing binds a callee's result back to
+the caller.
+
+```java
+String sql = queryBuilder.forRef(ref);   // returns "SELECT ... '" + ref + "'"
+return jdbcTemplate.query(sql, mapper);
+```
+
+The walk enters `forRef` with `ref` tainted, finds no sink there, and returns.
+The caller's `sql` is never tainted, so the sink is not reached.
+
+### Proposed fix
+
+Depends on `OI-44`, since the result has to land in a local. Record, per method,
+whether a returned expression mentions a parameter (a one-bit summary per
+parameter is enough to start). In the caller, a local assigned from a call whose
+tainted argument feeds the callee's return is tainted. Resolution tier and
+confidence carry over from the call, as for a forward hop.
+
+### Suggested tests
+
+* A builder method that returns a string made from its parameter taints the
+  caller's local.
+* A method that returns a constant does not.
+* An unresolved call does not taint its result (under-taint, stated in a note).
+
+---
+
+## 46. A path ignores sanitisers and validation  `OI-46`
+
+**Severity:** Medium. Over-taint, so it costs triage time and credibility, not
+missed findings.
+
+**Found:** 2026-11-30, with `OI-44`. Found by reading.
+
+### Symptom
+
+Any call whose arguments mention a tainted name is followed, and the callee's
+parameter is tainted. There is no concept of a call that cleans, validates or
+parameterises the value. Internal-library tables already carry a `sanitiser`
+role, and the SQL sink carries a `parameterised` posture, but the path search
+consults neither.
+
+### Proposed fix
+
+Do not drop the path. Record on the path that it passed through a method the
+tables mark `sanitiser`, or that it ends at a `parameterised` sink, and let that
+lower the ranking. This follows the existing rule that paths are emitted broadly
+and ranked honestly.
+
+### Suggested tests
+
+* A path ending at a `parameterised` sink says so in its detail.
+* A path through a library method marked `sanitiser` says so and names the method.
+* Neither case removes the path.
+
+---
+
+## 47. A path stops at the repository boundary, and nothing joins the pieces  `OI-47`
+
+**Severity:** High. Cross-repository flow is the stated reason the tool exists.
+Today it is assembled by the reader from separate artefacts.
+
+**Found:** 2026-11-30, by checking the abstract's claims about internal
+libraries and services. Found by reading. One part is **unverified** and marked
+so below.
+
+### Symptom
+
+Three separate things exist, and no finding connects them:
+
+* **Inside a repository:** `tainted-path`, from an entry point to a sink.
+* **Into an internal library:** a taint table per library
+  (`internal-libraries/<coord>.md`) giving a role for each public method. The
+  search does not continue into the library's own code, because calls that name
+  nothing declared in the repository are pruned before the walk.
+* **Between services:** an edge saying one repository calls an endpoint of
+  another, and an endpoint-anchored trace listing the callers.
+
+So for `fulfilment/fulfilment-commons` calling `warehouse-service-client`, the
+answer to "does this request parameter reach the SQL inside the client library?"
+is spread across a path, a table and an edge.
+
+**Unverified:** whether a path in the consuming repository ends at the call into
+the library when the method name is not sink-shaped. If the call is pruned, the
+consuming side has no finding at all and the join relies entirely on the table.
+Settle this with a test before designing the fix.
+
+Two related limits:
+
+* The trace is anchored on an **endpoint**. There is no trace anchored on a
+  sink ("who can reach this statement?") across repositories.
+* The joined path is not a record, so an LLM consumer or a reader rebuilds it
+  each time.
+
+### Proposed fix
+
+1. **Make a library method a sink in the consumer.** When a call resolves to a
+   method the library's table marks `sink` or `pass-through`, end (or continue)
+   the consumer's path there and cite the table row.
+2. **Emit a joined finding.** Where a path ends at `http-out` or `queue-pub`
+   and a cross-repository edge leads to an entry point with its own path,
+   emit one finding that cites all three, with the weakest link named as now.
+3. **Add a sink-anchored trace** once (2) exists, since it is the same join read
+   in the other direction.
+
+This is easier after `OI-34` (the project as the unit), because a client library
+and its service stop collapsing into one repository id.
+
+### Suggested tests
+
+* A consumer path ends at a call to a library method marked `sink`, and cites
+  the library's table.
+* A path ending at `http-out` joins to the receiving entry point's path as one
+  finding.
+* An unresolved outbound call produces no joined finding and appears in
+  `service-call-unmatched.jsonl` as now.
+
+---
+
+## 48. Internal-library taint tables are seeded for Java only, by regex  `OI-48`
+
+**Severity:** Medium. The tables are the only description of second-party code
+the tool has, and `OI-47` leans on them.
+
+**Found:** 2026-11-30, with `OI-47`. Found by reading `library_taint_java.py`
+and `curate_internal_libraries.py`.
+
+### Symptom
+
+`src2sink-curate` seeds a table by scanning Java public methods with seven
+regular expressions over parameter names and snippets (`String sql`,
+`execute(...)`, `kafkaTemplate.send`). Anything else defaults to an opaque
+propagator. There is no seeding for Kotlin, TypeScript, Python or Go, and rows
+are confirmed by hand.
+
+### Proposed fix
+
+Seed from what the scanner already knows instead of from a second, weaker
+reading of the source: a public method of a library repository that has a
+`tainted-path` from one of its parameters to a sink is a `sink` row, with the
+path as evidence. That needs library entry points (public API methods) to be
+treated as doors, and it inherits every language `OI-43` covers.
+
+### Suggested tests
+
+* A Kotlin library method that passes its parameter to a SQL sink is seeded as
+  a `sink` row with the path cited.
+* A method with no path is seeded `unknown`, not `propagator`.
+* A hand-edited row is never overwritten by re-seeding.
+
+---
+
+## 49. The documentation claims more than the path search delivers  `OI-49`
+
+**Severity:** Medium. Nothing here is a defect in the scanner. It is the same
+shape as the closing note of `OI-43`: a reader is told paths are found and is not
+told which ones are not.
+
+**Found:** 2026-11-30, while preparing a public talk about the tool.
+
+### Symptom
+
+* The 3.0.0 notes, `README.md` and `SCHEMA.md` say the tool states which entry
+  points reach which sinks. None of them says taint is matched by name
+  (`OI-44`), that return values are not followed (`OI-45`), or that the result
+  is one path per entry and sink pair with a search budget.
+* `README.md` is still titled "Source-Code Metabase" and lists access to a
+  corporate network as a prerequisite, in a public repository.
+* The limits that are documented (`OI-20`, `OI-43`) are in this file, not where
+  a new user reads first.
+
+### Proposed fix
+
+A "What a tainted path means, and what it does not" section in `README.md`,
+linked from `SCHEMA.md`, kept in step with `OI-44` to `OI-47` as they close.
+Retitle the README and move the internal prerequisites to a contributor note.
+
+### Suggested tests
+
+None in code. Add the section to the release checklist in `releasing.md`, so a
+release that changes the taint model updates it.
